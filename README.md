@@ -112,7 +112,9 @@ Selbsttests sind **lesend und ungefährlich**. Der Datenträger bleibt währendd
 | `0` | Unauffällig, oder es wurden nur Daten angezeigt |
 | `1` | Auffällig, stark abgenutzt oder nicht auswertbar |
 | `2` | Kritisch — SMART meldet einen Fehler oder die Reserve ist erschöpft |
-| `3` | Nutzungsfehler, fehlende Rechte oder fehlende Programme |
+| `3` | Nutzungsfehler, fehlende Rechte, fehlende Programme oder Auftrag nicht ausgeführt |
+
+Nicht ausgeführt heißt: Der Selbsttest ließ sich nicht starten, wurde abgebrochen oder endete ohne nachweisbares Ergebnis, ein Abbruch scheiterte, oder das Laufwerk antwortete bei Aktion 1 nicht mehr. Ein Befund über das Laufwerk geht vor: Ist es auffällig oder kritisch, bleibt es bei `1` bzw. `2`, auch wenn der Test nicht lief.
 
 ### Wie die Bewertung zustande kommt
 
@@ -125,7 +127,7 @@ Selbsttests sind **lesend und ungefährlich**. Der Datenträger bleibt währendd
 | Auffällig | Der jüngste Selbsttest ist mit einem Fehler beendet worden | 1 |
 | Auffällig | Ein Old_age-Attribut steht auf `FAILING_NOW` (z. B. Temperatur gerade über der Schwelle) | 1 |
 | Stark genutzt | Normalisierter Wert von `Wear_Leveling_Count`, `Percent_Lifetime_Remain`, `Media_Wearout_Indicator` oder `SSD_Life_Left` unter 20 | 1 |
-| Unbekannt | Weder Health-Status noch Attributtabelle lesbar | 1 |
+| Unbekannt | Weder Health-Status noch ein einziges Attribut lesbar | 1 |
 | Unauffällig | keiner der obigen Fälle | 0 |
 
 **NVMe**
@@ -145,14 +147,16 @@ Selbsttests sind **lesend und ungefährlich**. Der Datenträger bleibt währendd
 | Zustand | Auslöser | Code |
 |---|---|---|
 | Kritisch | `SMART Health Status` meldet eine drohende Störung (`… FAILURE …`, `BAD`) | 2 |
-| Auffällig | `SMART Health Status` meldet eine Warnung (`WARNING - …`, z. B. Temperaturschwelle überschritten) | 1 |
+| Auffällig | `SMART Health Status` meldet eine Warnung (`Warning - …`, z. B. Temperaturschwelle überschritten) | 1 |
 | Auffällig | `Elements in grown defect list` größer als 0 — das Gegenstück zu den Reallocated Sectors | 1 |
 | Auffällig | Der jüngste Selbsttest ist mit einem Fehler beendet worden | 1 |
 | Abgenutzt | `Percentage used endurance indicator` ab 90 % (nur SAS-SSDs) | 1 |
 | Unbekannt | keine Werte lesbar | 1 |
 | Unauffällig | keiner der obigen Fälle | 0 |
 
-Der jüngste Eintrag im Selbsttest-Log fließt in die Bewertung ein: Endet er mit einem Fehler (z. B. „Completed: read failure"), lautet der Zustand mindestens „Auffällig" und der Exitcode mindestens 1. Ein abgebrochener oder unterbrochener Test zählt nicht als Fehler. In der Werteliste steht das Ergebnis als „Letzter Selbsttest".
+Eine Reserve-Schwelle von 0 % gilt bei NVMe als „nicht angegeben" und löst nichts aus. Virtuelle Laufwerke (z. B. unter QEMU) melden Reserve und Schwelle beide mit 0 % und sind trotzdem in Ordnung.
+
+Der jüngste Eintrag im Selbsttest-Log fließt in die Bewertung ein: Endet er mit einem Fehler (z. B. „Completed: read failure"), lautet der Zustand mindestens „Auffällig" und der Exitcode mindestens 1. Ein abgebrochener oder unterbrochener Test zählt nicht als Fehler des Laufwerks, ein Eintrag mit unbekanntem Status weder als Fehler noch als Erfolg. In der Werteliste steht das Ergebnis als „Letzter Selbsttest".
 
 Wichtig: die Restlebensdauer steht im **normalisierten** Wert (Spalte `VALUE`), nicht im Rohwert. `Wear_Leveling_Count` mit Rohwert 201 und VALUE 94 heißt: 94 % Restlebensdauer, nicht 201 von irgendwas. Das ist eine der häufigsten Fehlinterpretationen von SMART-Daten.
 
@@ -206,6 +210,7 @@ Für dauerhafte Überwachung im Hintergrund ist der Daemon `smartd` aus demselbe
 - **Hardware-RAID-Controller** verstecken die einzelnen Platten. Dafür braucht es gerätespezifische Parameter wie `-d megaraid,N` oder `-d cciss,N`, die das Skript nicht automatisch durchprobiert.
 - **SAS/SCSI-Platten** liefern keine ATA-Attributtabelle. Ausgewertet werden Health-Status, Grown Defect List, Temperatur, Betriebsstunden und bei SSDs der Verschleiß. Die Fehlerzähler (`smartctl -l error`) fließen nicht in die Bewertung ein.
 - **Virtuelle Datenträger** (virtio, mmc) haben in der Regel gar keine SMART-Daten.
+- **NVMe-Selbsttests** beherrscht `smartctl` erst ab smartmontools 7.4. Mit älteren Versionen funktioniert bei NVMe nur die Zusammenfassung.
 - Die Restzeitschätzung ist eine Schätzung. ATA-Laufwerke melden den Fortschritt nur in 10-%-Stufen; eine gemessene Restzeit gibt es deshalb erst nach der ersten Stufe, vorher gilt die Herstellerangabe. Die ist oft großzügig gerundet.
 
 ### Fehlerbehebung
@@ -215,7 +220,8 @@ Für dauerhafte Überwachung im Hintergrund ist der Daemon `smartd` aus demselbe
 | `SMART-Zugriff benötigt root-Rechte` | Mit `sudo` starten |
 | `smartctl wurde nicht gefunden` | `smartmontools` installieren; auf manchen Systemen liegt es in `/usr/sbin` und ist für normale Nutzer nicht im PATH |
 | `smartctl kann … nicht ansprechen` | Kein Zugriff über die üblichen Transportarten. Manuell testen: `sudo smartctl -i -d sat /dev/sdX` |
-| `Es wurde kein laufender Selbsttest erkannt` | Das Laufwerk hat den Test entweder sofort beendet oder unterstützt keine Selbsttests (typisch bei USB und virtuellen Platten) |
+| `Es wurde kein laufender Selbsttest erkannt` | Das Laufwerk hat den Test angenommen, aber nicht ausgeführt (typisch bei USB und virtuellen Platten). War der Test nur sehr schnell fertig, erkennt das Skript ihn am neuen Eintrag im Selbsttest-Log |
+| `Das Laufwerk liefert keinen lesbaren Selbsttest-Status` | Sechs Abfragen in Folge sind gescheitert. Der Test kann trotzdem weiterlaufen; später mit Aktion 4 nachsehen |
 | Keine Attributwerte in der Zusammenfassung | Wahrscheinlich ein USB-Gehäuse, das SMART nicht durchreicht. Aktion 1 zeigt, was tatsächlich geliefert wird |
 
 ### Entwicklung
@@ -235,6 +241,19 @@ diff <(norm smart-monitor.de.sh) <(norm smart-monitor.en.sh)
 ```
 
 ### Versionen
+
+**1.2.1**
+
+- Exitcode: ein abgelehnter, abgebrochener oder nicht nachweisbar beendeter Selbsttest endet nicht mehr mit 0, sondern mit 3; ebenso ein gescheiterter Abbruch und eine Anzeige ohne Antwort vom Laufwerk
+- Selbsttest: Lesefehler gelten nicht mehr als „Test beendet"; 100 % gibt es nur bei nachgewiesenem Abschluss
+- Selbsttest: ein erkannter Fehler bleibt in der Bewertung, auch wenn das Log danach nicht mehr lesbar ist
+- Selbsttest: ein sofort fertiger Test wird am neuen Log-Eintrag erkannt
+- Bewertung: Verschleiß von SAS-SSDs wird tatsächlich ausgewertet (`smartctl` nennt ihn bei `-H`, nicht bei `-A`)
+- Bewertung: „Completed: handling damage??" zählt als Fehler; unbekannte Ergebnisse gelten nicht mehr als fehlerfrei
+- Bewertung: NVMe-Einträge mit unbekannter Testart werden nicht mehr übersprungen
+- Bewertung: SAS-Warnungen wie „Warning - background self-test failed" sind auffällig, nicht kritisch
+- Bewertung: eine Attributtabelle ohne Zeilen und ein Fehlerbit ohne passenden Text führen nicht mehr zu „Unauffällig"
+- Option `-d` mit leerem Wert wird abgelehnt, statt das einzige Laufwerk zu wählen
 
 **1.2.0**
 
@@ -359,7 +378,9 @@ Self-tests are **read-only and harmless**. The drive stays usable while one runs
 | `0` | Healthy, or data was only displayed |
 | `1` | Suspicious, heavily worn, or not readable |
 | `2` | Critical — SMART reports a failure or the spare pool is exhausted |
-| `3` | Usage error, missing privileges or missing programs |
+| `3` | Usage error, missing privileges, missing programs or request not carried out |
+
+Not carried out means: the self-test could not be started, was aborted or ended without a provable result, an abort failed, or the drive stopped answering during action 1. A finding about the drive takes precedence: if it is suspicious or critical, the code stays `1` or `2` even if the test did not run.
 
 ### How the verdict is reached
 
@@ -372,7 +393,7 @@ Self-tests are **read-only and harmless**. The drive stays usable while one runs
 | Suspicious | The most recent self-test ended with an error | 1 |
 | Suspicious | An old-age attribute is `FAILING_NOW` (e.g. temperature currently above its limit) | 1 |
 | Heavily used | Normalised value of `Wear_Leveling_Count`, `Percent_Lifetime_Remain`, `Media_Wearout_Indicator` or `SSD_Life_Left` below 20 | 1 |
-| Unknown | Neither health status nor attribute table readable | 1 |
+| Unknown | Neither health status nor a single attribute readable | 1 |
 | Healthy | None of the above | 0 |
 
 **NVMe**
@@ -392,14 +413,16 @@ Self-tests are **read-only and harmless**. The drive stays usable while one runs
 | Verdict | Trigger | Code |
 |---|---|---|
 | Critical | `SMART Health Status` reports an impending failure (`… FAILURE …`, `BAD`) | 2 |
-| Suspicious | `SMART Health Status` reports a warning (`WARNING - …`, e.g. temperature threshold exceeded) | 1 |
+| Suspicious | `SMART Health Status` reports a warning (`Warning - …`, e.g. temperature threshold exceeded) | 1 |
 | Suspicious | `Elements in grown defect list` greater than 0 — the counterpart of reallocated sectors | 1 |
 | Suspicious | The most recent self-test ended with an error | 1 |
 | Worn | `Percentage used endurance indicator` at 90 % or higher (SAS SSDs only) | 1 |
 | Unknown | No values readable | 1 |
 | Healthy | None of the above | 0 |
 
-The most recent self-test log entry is part of the verdict: if it ended with an error (e.g. "Completed: read failure"), the condition is at least "Suspicious" and the exit code at least 1. An aborted or interrupted test does not count as an error. The key values list shows the result as "Latest self-test".
+A spare threshold of 0 % counts as "not reported" for NVMe and triggers nothing. Virtual drives (e.g. under QEMU) report both spare and threshold as 0 % and are fine nonetheless.
+
+The most recent self-test log entry is part of the verdict: if it ended with an error (e.g. "Completed: read failure"), the condition is at least "Suspicious" and the exit code at least 1. An aborted or interrupted test does not count as an error of the drive, and an entry with an unknown status counts neither as an error nor as a success. The key values list shows the result as "Latest self-test".
 
 One thing worth knowing: remaining life lives in the **normalised** value (the `VALUE` column), not in the raw value. `Wear_Leveling_Count` with raw value 201 and VALUE 94 means 94 % life left, not 201 of anything. This is one of the most common misreadings of SMART data.
 
@@ -453,6 +476,7 @@ For continuous background monitoring, the `smartd` daemon from the same package 
 - **Hardware RAID controllers** hide the individual disks. They need device-specific parameters such as `-d megaraid,N` or `-d cciss,N`, which the script does not try automatically.
 - **SAS/SCSI drives** do not expose an ATA attribute table. What gets evaluated is the health status, the grown defect list, temperature, power-on hours and, on SSDs, wear. The error counters (`smartctl -l error`) are not part of the verdict.
 - **Virtual drives** (virtio, mmc) usually have no SMART data at all.
+- **NVMe self-tests** need smartmontools 7.4 or newer. With older versions only the summary works for NVMe.
 - The remaining-time figure is an estimate. ATA drives report progress in 10 % steps only, so a measured figure is available after the first step; until then the vendor figure applies, and that is often generously rounded.
 
 ### Troubleshooting
@@ -462,7 +486,8 @@ For continuous background monitoring, the `smartd` daemon from the same package 
 | `SMART access needs root privileges` | Run it with `sudo` |
 | `smartctl was not found` | Install `smartmontools`; on some systems it lives in `/usr/sbin` and is not in a normal user's PATH |
 | `smartctl cannot talk to …` | No access via the usual transports. Test by hand: `sudo smartctl -i -d sat /dev/sdX` |
-| `No running self-test was detected` | The drive either finished the test instantly or does not support self-tests (common with USB and virtual disks) |
+| `No running self-test was detected` | The drive accepted the test but did not carry it out (common with USB and virtual disks). If the test merely finished very quickly, the script recognises it by the new entry in the self-test log |
+| `The drive does not return a readable self-test status` | Six queries in a row failed. The test may still be running; check back later with action 4 |
 | No attribute values in the summary | Most likely a USB enclosure that does not pass SMART through. Action 1 shows what is actually returned |
 
 ### Development
@@ -482,6 +507,19 @@ diff <(norm smart-monitor.de.sh) <(norm smart-monitor.en.sh)
 ```
 
 ### Versions
+
+**1.2.1**
+
+- Exit code: a self-test that was rejected, aborted or not provably finished no longer ends with 0 but with 3; the same goes for a failed abort and for a display without an answer from the drive
+- Self-test: read errors no longer count as "test finished"; 100 % only appears when completion is proven
+- Self-test: a detected error stays in the verdict even if the log cannot be read afterwards
+- Self-test: a test that finishes instantly is recognised by the new log entry
+- Verdict: wear of SAS SSDs is now really evaluated (`smartctl` prints it with `-H`, not with `-A`)
+- Verdict: "Completed: handling damage??" counts as an error; unknown results no longer count as error-free
+- Verdict: NVMe entries with an unknown kind of test are no longer skipped
+- Verdict: SAS warnings such as "Warning - background self-test failed" are suspicious, not critical
+- Verdict: an attribute table without rows and a failure bit without matching text no longer lead to "Healthy"
+- Option `-d` with an empty value is rejected instead of picking the only drive
 
 **1.2.0**
 

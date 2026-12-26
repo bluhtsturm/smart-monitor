@@ -20,7 +20,7 @@
 #   0 = unauffällig / reine Anzeige
 #   1 = auffällig oder stark abgenutzt
 #   2 = kritisch (SMART FAILED)
-#   3 = Nutzungsfehler / fehlende Voraussetzungen
+#   3 = Nutzungsfehler / fehlende Voraussetzungen / Auftrag nicht ausgeführt
 #
 # Lizenz: MIT
 
@@ -29,13 +29,14 @@ set -o pipefail
 export LC_ALL=C
 
 PROGNAME="${0##*/}"
-VERSION="1.2.0"
+VERSION="1.2.1"
 
 # --- Konstanten --------------------------------------------------------------
 
 POLL_INTERVAL=10        # Sekunden zwischen zwei Fortschrittsabfragen
 STARTUP_INTERVAL=3      # Abfrageintervall, solange der Test noch anläuft
 START_GRACE=20          # Sekunden, die auf das Anlaufen des Tests gewartet wird
+MAX_POLL_ERRORS=6       # so viele unlesbare Abfragen in Folge beenden die Anzeige
 BAR_WIDTH=30            # Breite des Fortschrittsbalkens
 
 # Größte Zahl, die wir in bash-Arithmetik gefahrlos benutzen (int64-sicher).
@@ -49,7 +50,12 @@ EXIT_USAGE=3
 # --- Globale Zustände --------------------------------------------------------
 
 RESULT_CODE=$EXIT_OK
+ACTION_FAILED=0         # 1 = der Auftrag selbst (Test, Abbruch, Anzeige) misslang
 WATCH_ABORT=0
+
+# Ergebnis und Log des gerade beobachteten Selbsttests, für die Zusammenfassung.
+TEST_RESULT=""
+TEST_LOG=""
 
 OPT_DEVICE=""
 OPT_ACTION=""
@@ -102,7 +108,8 @@ Exitcodes:
   0  unauffällig oder reine Anzeige
   1  auffällig / stark abgenutzt
   2  kritisch (SMART FAILED)
-  3  Nutzungsfehler oder fehlende Voraussetzungen
+  3  Nutzungsfehler, fehlende Voraussetzungen oder Auftrag nicht ausgeführt
+     (z. B. Selbsttest nicht gestartet, abgebrochen oder ohne Ergebnis)
 
 Beispiele:
   sudo $PROGNAME
@@ -228,14 +235,32 @@ bar_for_percent() {
 #   Bit 1 = Gerät konnte nicht geöffnet werden
 #   Bit 2 = einzelnes SMART-Kommando fehlgeschlagen
 #   Bit 3..7 = Zustandsbefunde (DISK FAILING, Fehlerlog-Einträge usw.)
-# Nur Bit 0 und Bit 1 sind echte Fehlschläge. Alles andere ist eine gültige
-# Ausgabe, die wir auswerten wollen.
+# Der Wert wird unverändert durchgereicht, weil seine Bedeutung vom Aufruf
+# abhängt: Beim Lesen ist Bit 2 meist harmlos (ein optionales Log fehlt), beim
+# Starten oder Abbrechen eines Tests heißt es, dass das Kommando scheiterte.
 smart_exec() {
   local out rc
   out="$("$@" 2>&1)"
   rc=$?
   [[ -n $out ]] && printf '%s\n' "$out"
-  (( (rc & 3) == 0 ))
+  return "$rc"
+}
+
+# Bit 0 und Bit 1 heißen: Das Gerät hat gar nicht geantwortet.
+smart_reached() { (( ($1 & 3) == 0 )); }
+
+# Hat das Laufwerk ein Start- oder Abbruchkommando angenommen?
+# $1 = Rückgabewert, $2 = Ausgabe, $3 = Regex der Erfolgsmeldung
+#
+# Der Rückgabewert allein reicht nicht. Kündigt ein ATA-Laufwerk keine
+# Selbsttests an, setzt smartctl Bit 2 und startet den Test trotzdem. Umgekehrt
+# stehen fehlende NVMe-Selbsttests und abgeschaltetes SMART nur im Text, bei
+# Rückgabewert 0.
+command_accepted() {
+  local rc="$1" out="$2" success="$3"
+  grep -qiE "$success" <<<"$out" && return 0
+  (( (rc & 7) == 0 )) || return 1
+  ! grep -qiE 'not supported|SMART Disabled' <<<"$out"
 }
 
 # NVMe-Namespace auf den Controller-Knoten abbilden:
@@ -267,10 +292,12 @@ resolve_smart_access() {
     [[ -n $try ]] && read -r -a extra <<<"$try"
 
     if (( ${#extra[@]} > 0 )); then
-      out="$(smart_exec "$SMARTCTL_BIN" "${extra[@]}" -i "$SMART_TARGET" 2>&1)" || continue
+      out="$(smart_exec "$SMARTCTL_BIN" "${extra[@]}" -i "$SMART_TARGET" 2>&1)"
+      smart_reached $? || continue
       SMART_ARGS=("${extra[@]}")
     else
-      out="$(smart_exec "$SMARTCTL_BIN" -i "$SMART_TARGET" 2>&1)" || continue
+      out="$(smart_exec "$SMARTCTL_BIN" -i "$SMART_TARGET" 2>&1)"
+      smart_reached $? || continue
       SMART_ARGS=()
     fi
     SMART_INFO="$out"
@@ -578,14 +605,24 @@ recommended_minutes() {
 # Wichtig: "Self-test execution status" und "completed" stehen auch dann in der
 # Ausgabe, wenn nichts läuft; NVMe meldet im Ruhezustand ausdrücklich
 # "No self-test in progress". Darauf darf keine Ja/Nein-Prüfung aufbauen.
-POLL_RUNNING=0
+#
+# POLL_STATE kennt deshalb drei Werte:
+#   running    = ein Test läuft
+#   idle       = die Antwort belegt, dass kein Test läuft
+#   unreadable = keine verwertbare Antwort. Das ist kein Leerlauf: Sonst sähe
+#                ein Lesefehler aus wie ein beendeter Test.
+# POLL_RESULT ist das Ergebnis des letzten Tests, soweit die Antwort es nennt
+# (nur ATA; Werte wie bei selftest_line_status).
+POLL_STATE="unreadable"
 POLL_PCT=""
+POLL_RESULT=""
 
 poll_selftest_state() {
-  local family="$1" out status rem pct
+  local family="$1" out status rem pct code
 
-  POLL_RUNNING=0
+  POLL_STATE="unreadable"
   POLL_PCT=""
+  POLL_RESULT=""
 
   case "$family" in
     nvme)
@@ -596,10 +633,12 @@ poll_selftest_state() {
             | grep -oE '[0-9]+' | head -n1 || true)
       is_int "$pct" && POLL_PCT="$pct"
 
-      if [[ -n $status ]] && ! grep -qiE 'no self-test in progress' <<<"$status"; then
-        if grep -qiE 'in progress|[0-9]+%[[:space:]]*completed' <<<"$status"; then
-          POLL_RUNNING=1
-        fi
+      if grep -qiE 'no self-test in progress' <<<"$status"; then
+        POLL_STATE="idle"
+      elif grep -qiE 'in progress|[0-9]+%[[:space:]]*completed' <<<"$status"; then
+        POLL_STATE="running"
+      elif grep -qiE 'Self-tests not supported' <<<"$out"; then
+        POLL_STATE="idle"
       fi
       ;;
     scsi)
@@ -612,7 +651,9 @@ poll_selftest_state() {
       is_int "$rem" && POLL_PCT=$(( 100 - rem ))
 
       if [[ -n $POLL_PCT ]] || grep -qiE 'in progress' <<<"$(last_selftest_line "$out")"; then
-        POLL_RUNNING=1
+        POLL_STATE="running"
+      elif selftest_log_readable "$out"; then
+        POLL_STATE="idle"
       fi
       ;;
     *)
@@ -622,8 +663,23 @@ poll_selftest_state() {
       rem=$(grep -oE '[0-9]+% of test remaining' <<<"$out" | grep -oE '^[0-9]+' | head -n1 || true)
       is_int "$rem" && POLL_PCT=$(( 100 - rem ))
 
+      # "Self-test execution status:      ( 121)": Das obere Halbbyte ist der
+      # Ausgang des letzten Tests, unabhängig vom Selbsttest-Log.
+      code=$(grep -oiE 'Self-test execution status:[[:space:]]*\([[:space:]]*[0-9]+' <<<"$out" \
+             | grep -oE '[0-9]+$' | head -n1 || true)
+
       if grep -qiE '% of test remaining|Self-test routine in progress' <<<"$out"; then
-        POLL_RUNNING=1
+        POLL_STATE="running"
+      elif is_int "$code"; then
+        POLL_STATE="idle"
+        case $(( code / 16 )) in
+          0)           POLL_RESULT="ok" ;;
+          1|2)         POLL_RESULT="aborted" ;;
+          3|4|5|6|7|8) POLL_RESULT="failed" ;;
+        esac
+      elif grep -qiE 'General SMART Values' <<<"$out"; then
+        # Lesbar, aber ohne Statuszeile: Das Laufwerk kennt keine Selbsttests.
+        POLL_STATE="idle"
       fi
       ;;
   esac
@@ -631,17 +687,11 @@ poll_selftest_state() {
   return 0
 }
 
-selftest_is_running() {
-  poll_selftest_state "$1"
-  (( POLL_RUNNING == 1 ))
-}
-
 # Art eines bereits laufenden Tests (short / long), soweit das Selbsttest-Log
-# das verrät. Ohne Treffer bleibt die Ausgabe leer.
+# ($1) das verrät. Ohne Treffer bleibt die Ausgabe leer.
 running_test_mode() {
-  local out line
-  out="$(smartctl_dev -l selftest 2>/dev/null || true)"
-  line="$(grep -iE 'in progress' <<<"$out" | grep -viE 'no self-test in progress' | head -n1 || true)"
+  local line
+  line="$(grep -iE 'in progress' <<<"$1" | grep -viE 'no self-test in progress' | head -n1 || true)"
   case "$(lower "$line")" in
     *short*)           printf 'short' ;;
     *extended*|*long*) printf 'long' ;;
@@ -711,23 +761,36 @@ progress_remaining() {
 }
 
 abort_selftest() {
-  local family="$1"
+  local family="$1" out rc
 
   echo
-  if ! selftest_is_running "$family"; then
-    info "Auf $SMART_TARGET läuft derzeit kein Selbsttest."
-    return 0
-  fi
+  poll_selftest_state "$family"
+  case "$POLL_STATE" in
+    running) ;;
+    idle)
+      info "Auf $SMART_TARGET läuft derzeit kein Selbsttest."
+      return 0
+      ;;
+    *)
+      err "Der Selbsttest-Status von $SMART_TARGET ist nicht lesbar. Es wurde kein Abbruch gesendet."
+      ACTION_FAILED=1
+      return 0
+      ;;
+  esac
 
   info "Laufender Selbsttest auf $SMART_TARGET wird abgebrochen ..."
   echo
-  if smartctl_dev -X; then
-    echo
+  out="$(smartctl_dev -X)"
+  rc=$?
+  printf '%s\n' "$out"
+  echo
+  if command_accepted "$rc" "$out" 'aborted!|returned without error'; then
     info "Abbruch angefordert."
   else
     err "Der Abbruch konnte nicht durchgeführt werden."
-    return 1
+    ACTION_FAILED=1
   fi
+  return 0
 }
 
 # --- Selbsttest starten und beobachten ---------------------------------------
@@ -736,7 +799,8 @@ start_selftest() {
   local mode="$1" family="$2"
   local start_ts now elapsed pct remaining est_total est_min rem_txt
   local running=0 seen_running=0 attached=0 interval line last_pct=-1
-  local is_tty=0 max_pct=0 idle_polls=0 track_start="" running_mode result=""
+  local is_tty=0 max_pct=0 idle_polls=0 track_start="" running_mode
+  local out rc log rows base_rows base_ok=0 new_entry=0 poll_errors=0 result="unknown"
 
   [[ -t 1 ]] && is_tty=1
 
@@ -749,19 +813,32 @@ start_selftest() {
     echo
   fi
 
-  if selftest_is_running "$family"; then
+  poll_selftest_state "$family"
+
+  # Stand des Logs vor dem Test. Nur ein Eintrag, der danach neu ist, belegt den
+  # Ausgang dieses Tests; sonst gälte das Ergebnis eines älteren.
+  log="$(smartctl_dev -l selftest 2>/dev/null || true)"
+  selftest_log_readable "$log" && base_ok=1
+  base_rows="$(selftest_rows "$log")"
+
+  if [[ $POLL_STATE == "running" ]]; then
     # Der laufende Test kann eine andere Art haben als die gewählte. Für die
     # Herstellerschätzung zählt die Art des laufenden Tests.
-    running_mode="$(running_test_mode)"
+    running_mode="$(running_test_mode "$log")"
     [[ -n $running_mode ]] && mode="$running_mode"
     warn "Es läuft bereits ein Selbsttest ($mode). Es wird kein neuer gestartet, der laufende wird beobachtet."
     attached=1
     seen_running=1
     echo
   else
-    if ! smartctl_dev -t "$mode"; then
+    out="$(smartctl_dev -t "$mode")"
+    rc=$?
+    printf '%s\n' "$out"
+    if ! command_accepted "$rc" "$out" 'has begun'; then
+      echo
       err "Der Test konnte nicht gestartet werden."
-      return 1
+      ACTION_FAILED=1
+      return 0
     fi
   fi
 
@@ -782,24 +859,22 @@ start_selftest() {
 
   while true; do
     poll_selftest_state "$family"
-    running=$POLL_RUNNING
     pct="$POLL_PCT"
 
     now=$(date +%s)
     elapsed=$(( now - start_ts ))
 
-    if (( running == 1 )); then
-      seen_running=1
-      idle_polls=0
-    else
-      idle_polls=$(( idle_polls + 1 ))
-    fi
+    running=0
+    case "$POLL_STATE" in
+      running) running=1; seen_running=1; idle_polls=0; poll_errors=0 ;;
+      idle)    idle_polls=$(( idle_polls + 1 )); poll_errors=0 ;;
+      *)       poll_errors=$(( poll_errors + 1 )) ;;
+    esac
 
     line=""
     if (( running == 0 && seen_running == 1 )); then
-      # Entweder ist der Test fertig, oder eine einzelne Abfrage ist
-      # danebengegangen. Die Anzeige bleibt stehen, bis die nächste Abfrage
-      # das bestätigt.
+      # Entweder ist der Test fertig, oder die Abfrage ist danebengegangen.
+      # Die Anzeige bleibt stehen, bis die nächsten Abfragen das klären.
       :
     elif is_int "$pct"; then
       progress_track "$pct" "$now" "$track_start"
@@ -856,17 +931,21 @@ start_selftest() {
     (( WATCH_ABORT )) && break
 
     if (( running == 0 )); then
-      # Erst aufhören, wenn zwei Abfragen in Folge keinen Test mehr sehen,
-      # oder wenn der Test nach der Anlaufzeit noch immer nicht läuft.
+      # Erst aufhören, wenn zwei Abfragen keinen Test mehr sehen, wenn der
+      # Test nach der Anlaufzeit noch immer nicht läuft, oder wenn das
+      # Laufwerk dauerhaft nicht mehr lesbar antwortet.
       if (( seen_running == 1 && idle_polls >= 2 )); then
         break
       fi
-      if (( seen_running == 0 && elapsed >= START_GRACE )); then
+      if (( seen_running == 0 && poll_errors == 0 && elapsed >= START_GRACE )); then
+        break
+      fi
+      if (( poll_errors >= MAX_POLL_ERRORS )); then
         break
       fi
     fi
 
-    if (( seen_running && running )); then
+    if (( seen_running && (running || poll_errors) )); then
       interval=$POLL_INTERVAL
     else
       interval=$STARTUP_INTERVAL
@@ -878,12 +957,26 @@ start_selftest() {
 
   trap - INT
 
-  if (( WATCH_ABORT == 0 && seen_running == 1 )); then
-    # Wie ist der Test ausgegangen? Ein Abbruch oder Lesefehler darf nicht
-    # als voller Balken enden.
-    result="$(selftest_line_status "$(last_selftest_line "$(smartctl_dev -l selftest 2>/dev/null || true)")")"
+  if (( WATCH_ABORT == 0 && poll_errors < MAX_POLL_ERRORS )); then
+    # Wie ist der Test ausgegangen? Ohne Beleg für einen fehlerfreien Abschluss
+    # gibt es keinen vollen Balken.
+    log="$(smartctl_dev -l selftest 2>/dev/null || true)"
+    rows="$(selftest_rows "$log")"
+    selftest_log_readable "$log" && TEST_LOG="$log"
 
-    if [[ $result == "ok" || $result == "unknown" ]]; then
+    if (( base_ok )); then
+      [[ $rows != "$base_rows" ]] && new_entry=1
+    else
+      new_entry=$seen_running
+    fi
+
+    (( new_entry )) && result="$(selftest_line_status "$(last_selftest_line "$log")")"
+    if [[ $result == "unknown" && -n $POLL_RESULT ]] && (( seen_running )); then
+      result="$POLL_RESULT"
+    fi
+    TEST_RESULT="$result"
+
+    if [[ $result == "ok" ]]; then
       line=$(printf '%s %3d%%  vergangen: %s  verbleibend: %s' \
         "$(bar_for_percent 100 "$BAR_WIDTH")" 100 "$(human_duration "$elapsed")" "0s")
       if (( is_tty )); then
@@ -899,14 +992,22 @@ start_selftest() {
 
   if (( WATCH_ABORT )); then
     info "Anzeige abgebrochen. Der Test läuft im Hintergrund weiter."
-  elif (( seen_running == 0 )); then
-    warn "Es wurde kein laufender Selbsttest erkannt. Entweder war er sofort fertig oder das Laufwerk unterstützt ihn nicht."
+  elif (( poll_errors >= MAX_POLL_ERRORS )); then
+    warn "Das Laufwerk liefert keinen lesbaren Selbsttest-Status. Ob der Test noch läuft und wie er ausging, ist offen."
+    ACTION_FAILED=1
+  elif [[ $result == "ok" ]]; then
+    info "Test abgeschlossen."
   elif [[ $result == "failed" ]]; then
     warn "Der Test ist beendet, aber nicht fehlerfrei. Details stehen im Selbsttest-Log unten."
   elif [[ $result == "aborted" ]]; then
     warn "Der Test wurde abgebrochen, bevor er fertig war."
+    ACTION_FAILED=1
+  elif (( seen_running == 0 )); then
+    warn "Es wurde kein laufender Selbsttest erkannt, und das Selbsttest-Log enthält keinen neuen Eintrag. Vermutlich hat das Laufwerk den Test nicht ausgeführt."
+    ACTION_FAILED=1
   else
-    info "Test abgeschlossen."
+    warn "Der Test läuft nicht mehr, sein Ergebnis ließ sich aber nicht bestätigen."
+    ACTION_FAILED=1
   fi
 
   return 0
@@ -916,7 +1017,12 @@ start_selftest() {
 
 show_full_smart() {
   echo
-  smartctl_dev -x || true
+  smartctl_dev -x
+  if ! smart_reached $?; then
+    err "Die SMART-Daten von $SMART_TARGET konnten nicht gelesen werden."
+    ACTION_FAILED=1
+  fi
+  return 0
 }
 
 # Liest ein Attribut aus der Tabelle von "smartctl -A".
@@ -936,6 +1042,16 @@ ata_field() {
 
 ata_raw() { ata_field "$1" "RAW_VALUE" "$2"; }
 ata_val() { ata_field "$1" "VALUE"     "$2"; }
+
+# Gibt 1 aus, wenn die Tabelle mindestens eine Attributzeile enthält, sonst 0.
+# Eine Kopfzeile allein (abgeschnittene Antwort) sagt nichts über das Laufwerk.
+ata_has_rows() {
+  awk '
+    /ATTRIBUTE_NAME/ { head = 1; next }
+    head && $1 ~ /^[0-9]+$/ && NF >= 4 { found = 1; exit }
+    END { print found + 0 }
+  ' <<<"$1"
+}
 
 # Listet Attribute, die gerade unter ihrer Herstellerschwelle liegen
 # (WHEN_FAILED = FAILING_NOW, im "brief"-Format FAIL = NOW).
@@ -967,10 +1083,20 @@ kv_field() {
   trim "$val"
 }
 
-# Wertet die Ausgabe von "smartctl -H" aus.
+# Wertet Ausgabe ($1) und Rückgabewert ($2) von "smartctl -H" aus.
 health_state_from() {
-  local out="$1"
+  local out="$1" rc="${2:-0}"
 
+  # SCSI/SAS: "Warning - specified temperature exceeded" und ähnliche. Das muss
+  # zuerst kommen, denn smartctl setzt Bit 3 auch bei bloßen Warnungen, und
+  # eine davon lautet "Warning - background self-test failed".
+  if grep -qiE '^SMART Health Status:[[:space:]]*WARNING' <<<"$out"; then
+    printf 'WARNUNG'; return 0
+  fi
+  # Bit 3 = DISK FAILING. Gilt auch, wenn der Text dazu fehlt.
+  if (( rc & 8 )); then
+    printf 'FAILED'; return 0
+  fi
   if grep -qiE '^SMART overall-health self-assessment test result:[[:space:]]*PASSED' <<<"$out"; then
     printf 'PASSED'; return 0
   fi
@@ -986,10 +1112,6 @@ health_state_from() {
   if grep -qiE 'FAILING_NOW' <<<"$out"; then
     printf 'FAILED'; return 0
   fi
-  # SCSI/SAS: "WARNING - TEMPERATURE THRESHOLD EXCEEDED" und ähnliche.
-  if grep -qiE '^SMART Health Status:[[:space:]]*WARNING' <<<"$out"; then
-    printf 'WARNUNG'; return 0
-  fi
 
   printf 'UNBEKANNT'
 }
@@ -1002,20 +1124,38 @@ strip_banner() {
   ' <<<"${1-}"
 }
 
-# Holt den jüngsten Eintrag aus dem Selbsttest-Log (ATA und NVMe).
-last_selftest_line() {
-  local out="$1"
+# Alle Einträge des Selbsttest-Logs, der jüngste zuerst. ATA und SCSI schreiben
+# "# 1  Short offline ...", NVMe " 0   Short ...". Die Testart wird nicht
+# geprüft: Bei unbekannten Arten steht dort "Unknown (0x3)". Zwei Leerzeichen
+# nach der Nummer trennen NVMe-Einträge von Sätzen wie "1 of 2 failed
+# self-tests are outdated ...".
+selftest_rows() {
   awk '
-    /^#[[:space:]]*[0-9]+/ { print; exit }
-    /^[[:space:]]*[0-9]+[[:space:]]+(Short|Extended|Conveyance|Vendor)/ { print; exit }
-  ' <<<"$out"
+    /^#[[:space:]]*[0-9]+[[:space:]]/ { print; next }
+    /^[[:space:]]*[0-9]+[[:space:]][[:space:]]+[A-Za-z]/ { print }
+  ' <<<"$1"
+}
+
+# Der jüngste Eintrag.
+last_selftest_line() {
+  local rows
+  rows="$(selftest_rows "$1")"
+  printf '%s' "${rows%%$'\n'*}"
+}
+
+# Ist das ein gelesenes Log, also Einträge oder die Auskunft, dass es leer ist?
+selftest_log_readable() {
+  [[ -n "$(selftest_rows "$1")" ]] || grep -qiE 'No self-tests (have been )?logged' <<<"$1"
 }
 
 # Ordnet einen Selbsttest-Logeintrag ein:
 #   ok      = fehlerfrei abgeschlossen
 #   failed  = mit Fehler beendet (Lesefehler, fehlgeschlagenes Segment ...)
 #   aborted = abgebrochen oder unterbrochen, sagt nichts über das Laufwerk
+#   unclear = Eintrag mit unbekanntem Status, z. B. "Unknown result (0xa)"
 #   unknown = kein Eintrag oder Test noch "in progress"
+# Fehler werden vor Abbrüchen geprüft, weil auch die Testart in der Zeile steht
+# ("Abort offline test").
 selftest_line_status() {
   local line="$1"
 
@@ -1025,13 +1165,16 @@ selftest_line_status() {
     printf 'ok'
   elif grep -qiE 'in progress' <<<"$line"; then
     printf 'unknown'
-  elif grep -qiE 'abort|interrupt' <<<"$line"; then
-    printf 'aborted'
-  elif grep -qiE 'fail|error' <<<"$line"; then
+  elif grep -qiE 'fail|error|damage' <<<"$line"; then
+    # "damage": ATA meldet "Completed: handling damage??"
     printf 'failed'
-  else
-    # z. B. SCSI: schlicht "Completed"
+  elif grep -qiE 'aborted|interrupted' <<<"$line"; then
+    printf 'aborted'
+  elif grep -qiE 'completed([[:space:]]|$)' <<<"$line"; then
+    # SCSI: schlicht "Completed", ohne Doppelpunkt oder Komma dahinter
     printf 'ok'
+  else
+    printf 'unclear'
   fi
 }
 
@@ -1041,6 +1184,7 @@ selftest_status_text() {
     ok)      printf 'fehlerfrei' ;;
     failed)  printf 'mit Fehler beendet' ;;
     aborted) printf 'abgebrochen' ;;
+    unclear) printf 'Ergebnis unklar, siehe Log' ;;
     *)       printf 'unbekannt' ;;
   esac
 }
@@ -1058,6 +1202,8 @@ summary_nvme() {
   media_err="$(kv_field 'Media and Data Integrity Errors' "$attrs")"
   poh="$(kv_field 'Power On Hours' "$attrs")"
 
+  # Eine Schwelle von 0 % heißt "nicht angegeben". Virtuelle NVMe-Laufwerke
+  # (QEMU) melden Reserve und Schwelle beide mit 0 % und sind völlig gesund.
   if [[ $health_state == "FAILED" ]]; then
     verdict="Kritisch"
     message="SMART meldet einen klaren Fehler. Bitte sofort sichern und das Laufwerk ersetzen."
@@ -1173,7 +1319,7 @@ summary_scsi() {
 summary_ata() {
   local health_state="$1" attrs="$2" st_status="${3:-unknown}"
   local realloc realloc_ev pending uncorr temp wear poh wear_num
-  local failing_pre failing_old has_table=0
+  local failing_pre failing_old has_table
   local verdict message
 
   realloc="$(ata_raw Reallocated_Sector_Ct "$attrs")"
@@ -1195,7 +1341,7 @@ summary_ata() {
   # Werte unter der Schwelle liegen. Deshalb die Tabelle selbst prüfen.
   failing_pre="$(ata_failing_now pre "$attrs")"
   failing_old="$(ata_failing_now old "$attrs")"
-  grep -q 'ATTRIBUTE_NAME' <<<"$attrs" && has_table=1
+  has_table="$(ata_has_rows "$attrs")"
 
   if [[ $health_state == "FAILED" ]]; then
     verdict="Kritisch"
@@ -1253,17 +1399,26 @@ summary_ata() {
 
 friendly_summary() {
   local family="$1"
-  local health_output health_state attrs selftest_log st_status
+  local health_output health_rc health_state attrs selftest_log st_status
 
-  health_output="$(smartctl_dev -H 2>/dev/null || true)"
-  health_state="$(health_state_from "$health_output")"
+  health_output="$(smartctl_dev -H 2>/dev/null)"
+  health_rc=$?
+  health_state="$(health_state_from "$health_output" "$health_rc")"
 
   attrs="$(smartctl_dev -A 2>/dev/null || true)"
+  # Den Verschleiß von SAS-SSDs druckt smartctl bei -H, nicht bei -A.
+  [[ $family == "scsi" ]] && attrs+=$'\n'"$health_output"
 
   # Ein fehlgeschlagener Selbsttest gehört in die Bewertung selbst. Sonst
   # stünde "Zustand: Unauffällig" direkt über einem Lesefehler im Log.
   selftest_log="$(smartctl_dev -l selftest 2>/dev/null || true)"
+  # Lässt sich das Log jetzt nicht lesen, gilt der Stand vom Ende des gerade
+  # beobachteten Tests. Ein dort erkannter Fehler darf nicht verloren gehen.
+  if [[ -n $TEST_LOG ]] && ! selftest_log_readable "$selftest_log"; then
+    selftest_log="$TEST_LOG"
+  fi
   st_status="$(selftest_line_status "$(last_selftest_line "$selftest_log")")"
+  [[ $TEST_RESULT == "failed" ]] && st_status="failed"
 
   case "$family" in
     nvme) summary_nvme "$health_state" "$attrs" "$st_status" ;;
@@ -1290,7 +1445,9 @@ parse_args() {
       -h|--help)    usage; exit $EXIT_OK ;;
       -V|--version) printf '%s %s\n' "$PROGNAME" "$VERSION"; exit $EXIT_OK ;;
       -d|--device)
-        (( $# >= 2 )) || { err "$1 benötigt ein Gerät als Argument."; exit $EXIT_USAGE; }
+        # Auch leer ablehnen: Bei -d "$DISK" mit nicht gesetzter Variable würde
+        # sonst ungefragt das einzige vorhandene Laufwerk gewählt.
+        [[ -n ${2-} && -n ${2//[[:space:]]/} ]] || { err "$1 benötigt ein Gerät als Argument."; exit $EXIT_USAGE; }
         OPT_DEVICE="$2"; shift 2 ;;
       -a|--action)
         (( $# >= 2 )) || { err "$1 benötigt eine Zahl von 1 bis 5."; exit $EXIT_USAGE; }
@@ -1348,13 +1505,19 @@ main() {
 
   case "$OPT_ACTION" in
     1) show_full_smart ;;
-    2) start_selftest short "$sel_family" || exit $EXIT_USAGE
+    2) start_selftest short "$sel_family"
        friendly_summary "$sel_family" ;;
-    3) start_selftest long "$sel_family" || exit $EXIT_USAGE
+    3) start_selftest long "$sel_family"
        friendly_summary "$sel_family" ;;
     4) friendly_summary "$sel_family" ;;
-    5) abort_selftest "$sel_family" || exit $EXIT_USAGE ;;
+    5) abort_selftest "$sel_family" ;;
   esac
+
+  # Ein nicht ausgeführter Auftrag darf nicht als Erfolg enden. Ein Befund über
+  # das Laufwerk (1 oder 2) ist aber wichtiger und bleibt als Exitcode stehen.
+  if (( ACTION_FAILED && RESULT_CODE == EXIT_OK )); then
+    RESULT_CODE=$EXIT_USAGE
+  fi
 
   exit "$RESULT_CODE"
 }
